@@ -1,6 +1,7 @@
 import io
 import os
 import re
+import ssl
 import time
 import json
 import asyncio
@@ -81,11 +82,48 @@ async def convert_eps(file: UploadFile = File(...)):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-def fetch_adobe_sync(mode: str, query: str, sort: str, asset_type: str, ai_filter: str, page: str) -> dict:
-    # Build proper Adobe Stock URL based on mode (keyword vs contributor)
-    params = {
-        "search_page": page
+def download_html_with_fallback(target_url: str) -> str:
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Cache-Control": "no-cache"
     }
+
+    # Attempt 1: Direct request
+    try:
+        req = urllib.request.Request(target_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=12, context=ctx) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+            if '"id"' in html and len(html) > 5000:
+                return html
+    except Exception:
+        pass
+
+    # Attempt 2: Fallback via AllOrigins proxy if Render IP is blocked
+    try:
+        proxy_url = f"https://api.allorigins.win/get?url={urllib.parse.quote(target_url)}"
+        req = urllib.request.Request(proxy_url, headers={"User-Agent": headers["User-Agent"]})
+        with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            html = data.get("contents", "")
+            if html and len(html) > 5000:
+                return html
+    except Exception:
+        pass
+
+    # Attempt 3: Fallback via CodeTabs proxy
+    proxy_url_2 = f"https://api.codetabs.com/v1/proxy?quest={urllib.parse.quote(target_url)}"
+    req = urllib.request.Request(proxy_url_2, headers={"User-Agent": headers["User-Agent"]})
+    with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
+        return resp.read().decode("utf-8", errors="ignore")
+
+def fetch_adobe_sync(mode: str, query: str, sort: str, asset_type: str, ai_filter: str, page: str) -> dict:
+    params = {"search_page": page}
 
     if sort == "downloads":
         params["order"] = "nb_downloads"
@@ -103,14 +141,12 @@ def fetch_adobe_sync(mode: str, query: str, sort: str, asset_type: str, ai_filte
         params["filters[generative_ai]"] = "1"
 
     if mode == "contributor":
-        # Extract contributor ID if full URL is given, or use direct URL
         if query.startswith("http"):
             base_url = query.split("?")[0]
         else:
             base_url = f"https://stock.adobe.com/contributor/{urllib.parse.quote(query)}"
         target_url = f"{base_url}?{urllib.parse.urlencode(params)}"
     else:
-        # Keyword or Asset ID search
         if query.isdigit():
             target_url = f"https://stock.adobe.com/images/asset/{query}"
         else:
@@ -125,20 +161,8 @@ def fetch_adobe_sync(mode: str, query: str, sort: str, asset_type: str, ai_filte
         if now - cached["timestamp"] < CACHE_TTL:
             return cached["data"]
 
-    req = urllib.request.Request(
-        target_url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9",
-            "Referer": "https://stock.adobe.com/"
-        }
-    )
+    html = download_html_with_fallback(target_url)
 
-    with urllib.request.urlopen(req, timeout=15) as response:
-        html = response.read().decode("utf-8", errors="ignore")
-
-    # Total competition / portfolio count
     total_results = 0
     total_match = re.search(r'"total_results"\s*:\s*(\d+)', html)
     if total_match:
@@ -212,11 +236,11 @@ async def track_adobe(
 ):
     query = (q or url).strip()
     if not query:
-        raise HTTPException(status_code=400, detail="Search query or Contributor URL/ID is required")
+        return {"source": "error", "totalResults": 0, "assets": [], "error": "Query is empty"}
 
     try:
         loop = asyncio.get_event_loop()
         data = await loop.run_in_executor(None, fetch_adobe_sync, mode, query, sort, type, ai, page.strip())
         return data
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        return {"source": "error", "totalResults": 0, "assets": [], "error": str(e)}
