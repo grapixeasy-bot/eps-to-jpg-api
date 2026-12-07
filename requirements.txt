@@ -2,4 +2,4 @@ fastapi
 uvicorn
 python-multipart
 pillow
-playwright
+curl_cffi
