@@ -1,9 +1,14 @@
 import io
 import os
+import re
+import time
+import json
 import asyncio
 import subprocess
 import tempfile
 import base64
+import urllib.request
+import urllib.parse
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image
@@ -20,9 +25,12 @@ app.add_middleware(
 
 render_semaphore = asyncio.Semaphore(2)
 
+ADOBE_TRACKER_CACHE = {}
+CACHE_TTL = 86400
+
 @app.get("/")
 def home():
-    return {"status": "EPS Converter API is running!"}
+    return {"status": "EPS Converter & Adobe Analytics API is running!"}
 
 def process_eps_sync(content: bytes) -> str:
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -32,7 +40,6 @@ def process_eps_sync(content: bytes) -> str:
         with open(eps_path, "wb") as f:
             f.write(content)
 
-        # Super fast rendering flags (-r36 and AlphaBits=1)
         cmd = [
             "gs",
             "-dSAFER",
@@ -71,5 +78,145 @@ async def convert_eps(file: UploadFile = File(...)):
 
         return {"preview": f"data:image/jpeg;base64,{b64_str}"}
 
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+def fetch_adobe_sync(mode: str, query: str, sort: str, asset_type: str, ai_filter: str, page: str) -> dict:
+    # Build proper Adobe Stock URL based on mode (keyword vs contributor)
+    params = {
+        "search_page": page
+    }
+
+    if sort == "downloads":
+        params["order"] = "nb_downloads"
+    elif sort == "recent":
+        params["order"] = "creation"
+    else:
+        params["order"] = "relevance"
+
+    if asset_type in ["vector", "photo", "illustration"]:
+        params[f"filters[content_type:{asset_type}]"] = "1"
+
+    if ai_filter == "exclude_ai":
+        params["filters[generative_ai]"] = "0"
+    elif ai_filter == "only_ai":
+        params["filters[generative_ai]"] = "1"
+
+    if mode == "contributor":
+        # Extract contributor ID if full URL is given, or use direct URL
+        if query.startswith("http"):
+            base_url = query.split("?")[0]
+        else:
+            base_url = f"https://stock.adobe.com/contributor/{urllib.parse.quote(query)}"
+        target_url = f"{base_url}?{urllib.parse.urlencode(params)}"
+    else:
+        # Keyword or Asset ID search
+        if query.isdigit():
+            target_url = f"https://stock.adobe.com/images/asset/{query}"
+        else:
+            params["k"] = query
+            target_url = f"https://stock.adobe.com/search?{urllib.parse.urlencode(params)}"
+
+    cache_key = target_url
+    now = time.time()
+
+    if cache_key in ADOBE_TRACKER_CACHE:
+        cached = ADOBE_TRACKER_CACHE[cache_key]
+        if now - cached["timestamp"] < CACHE_TTL:
+            return cached["data"]
+
+    req = urllib.request.Request(
+        target_url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": "https://stock.adobe.com/"
+        }
+    )
+
+    with urllib.request.urlopen(req, timeout=15) as response:
+        html = response.read().decode("utf-8", errors="ignore")
+
+    # Total competition / portfolio count
+    total_results = 0
+    total_match = re.search(r'"total_results"\s*:\s*(\d+)', html)
+    if total_match:
+        total_results = int(total_match.group(1))
+
+    assets = []
+    seen_ids = set()
+    matches = re.findall(r'"id"\s*:\s*(\d+)\s*,\s*"title"\s*:\s*"([^"]+)"', html)
+
+    for asset_id, raw_title in matches:
+        if asset_id in seen_ids:
+            continue
+        seen_ids.add(asset_id)
+
+        try:
+            title = raw_title.encode("utf-8").decode("unicode_escape")
+        except Exception:
+            title = raw_title
+
+        pos = html.find(f'"id":{asset_id}')
+        if pos == -1:
+            pos = html.find(f'"id": {asset_id}')
+        block = html[pos:pos + 1600] if pos != -1 else ""
+
+        dl_match = re.search(r'"nb_downloads"\s*:\s*(\d+)', block)
+        view_match = re.search(r'"nb_views"\s*:\s*(\d+)', block)
+        thumb_match = re.search(r'"thumbnail_url"\s*:\s*"([^"]+)"', block)
+        kw_match = re.search(r'"keywords"\s*:\s*\[(.*?)\]', block)
+
+        keywords = []
+        if kw_match:
+            keywords = re.findall(r'"([^"]+)"', kw_match.group(1))[:35]
+
+        thumbnail = ""
+        if thumb_match:
+            thumbnail = thumb_match.group(1).replace("\\u002F", "/").replace("\\/", "/")
+
+        assets.append({
+            "id": asset_id,
+            "title": title,
+            "downloads": int(dl_match.group(1)) if dl_match else 0,
+            "views": int(view_match.group(1)) if view_match else 0,
+            "thumbnail": thumbnail,
+            "keywords": keywords
+        })
+
+    result_payload = {
+        "source": "Live Adobe Stock Analytics",
+        "totalResults": total_results,
+        "page": int(page) if page.isdigit() else 1,
+        "assets": assets[:50]
+    }
+
+    if len(assets) > 0:
+        ADOBE_TRACKER_CACHE[cache_key] = {
+            "timestamp": now,
+            "data": result_payload
+        }
+
+    return result_payload
+
+@app.get("/track-adobe")
+async def track_adobe(
+    mode: str = "keyword",
+    q: str = "",
+    url: str = "",
+    sort: str = "downloads",
+    type: str = "all",
+    ai: str = "all",
+    page: str = "1"
+):
+    query = (q or url).strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Search query or Contributor URL/ID is required")
+
+    try:
+        loop = asyncio.get_event_loop()
+        data = await loop.run_in_executor(None, fetch_adobe_sync, mode, query, sort, type, ai, page.strip())
+        return data
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
